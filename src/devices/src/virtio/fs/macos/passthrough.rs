@@ -3966,7 +3966,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(root.join("file"), b"original").unwrap();
         let filesystem = PassthroughFs::new(
-            Config { root_dir: root.to_string_lossy().into_owned(), ..Default::default() },
+            Config { root_dir: root.to_str().expect("UTF-8 test root").to_owned(), ..Default::default() },
             Arc::new(InodeAllocator::new()),
         ).unwrap();
         FileSystem::init(&filesystem, FsOptions::empty()).unwrap();
