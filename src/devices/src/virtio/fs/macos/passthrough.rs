@@ -2400,9 +2400,20 @@ impl FileSystem for PassthroughFs {
         &self,
         _ctx: Context,
         inode: Inode,
-        _handle: Option<Handle>,
+        handle: Option<Handle>,
     ) -> io::Result<(bindings::stat64, Duration)> {
-        self.do_getattr(inode)
+        let Some(handle) = handle else { return self.do_getattr(inode); };
+        let data = self.handles.read().unwrap().get(&handle)
+            .filter(|data| data.inode == inode).cloned();
+        let data = match data {
+            Some(data) => data,
+            None if handle == 0 && self.zero_message_open.load(Ordering::Relaxed) => self.inode_fd(inode, false)?,
+            None => return Err(ebadf()),
+        };
+        let file = data.file.read().unwrap();
+        let inode_data = self.inode_data(inode);
+        let st = self.gstat(&InodeHandle::Fd(file.as_raw_fd()), inode_data.as_deref())?;
+        Ok((st, self.cfg.attr_timeout))
     }
 
     fn setattr(
@@ -3943,6 +3954,38 @@ mod tests {
         }
         assert_eq!(modes, vec![0o666, 0o2666]);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn getattr_uses_open_handle_after_host_unlink_and_replacement() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("libkrun-getattr-held-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"original").unwrap();
+        let filesystem = PassthroughFs::new(
+            Config { root_dir: root.to_string_lossy().into_owned(), ..Default::default() },
+            Arc::new(InodeAllocator::new()),
+        ).unwrap();
+        FileSystem::init(&filesystem, FsOptions::empty()).unwrap();
+        let context = Context { uid: 0, gid: 0, pid: 0 };
+        let name = CString::new("file").unwrap();
+        let entry = FileSystem::lookup(&filesystem, context, fuse::ROOT_ID, &name).unwrap();
+        let (handle, _) = FileSystem::open(&filesystem, context, entry.inode, false, libc::O_RDONLY as u32).unwrap();
+        let handle = handle.unwrap();
+        let witness = File::open(root.join("file")).unwrap();
+        fs::remove_file(root.join("file")).unwrap();
+        fs::write(root.join("file"), b"replacement with different length").unwrap();
+        let expected = witness.metadata().unwrap();
+        let (actual, _) = FileSystem::getattr(&filesystem, context, entry.inode, Some(handle)).unwrap();
+        assert_eq!(actual.st_ino, expected.ino());
+        assert_eq!(actual.st_size as u64, expected.len());
+        assert_eq!((actual.st_ctime, actual.st_ctime_nsec), (expected.ctime(), expected.ctime_nsec()));
+        let Err(error) = FileSystem::getattr(&filesystem, context, fuse::ROOT_ID, Some(handle)) else {
+            panic!("a handle for another inode must be rejected");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        FileSystem::release(&filesystem, context, entry.inode, 0, handle, false, false, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
