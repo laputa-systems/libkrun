@@ -2402,13 +2402,16 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         handle: Option<Handle>,
     ) -> io::Result<(bindings::stat64, Duration)> {
-        let Some(handle) = handle else { return self.do_getattr(inode); };
-        let data = self.handles.read().unwrap().get(&handle)
-            .filter(|data| data.inode == inode).cloned();
+        let Some(handle) = handle else {
+            return self.do_getattr(inode);
+        };
+        let data = self.handles.read().unwrap().get(&handle).cloned();
         let data = match data {
-            Some(data) => data,
-            None if handle == 0 && self.zero_message_open.load(Ordering::Relaxed) => self.inode_fd(inode, false)?,
-            None => return Err(ebadf()),
+            Some(data) if data.inode == inode => data,
+            None if handle == 0 && self.zero_message_open.load(Ordering::Relaxed) => {
+                return self.do_getattr(inode);
+            }
+            _ => return Err(ebadf()),
         };
         let file = data.file.read().unwrap();
         let inode_data = self.inode_data(inode);
