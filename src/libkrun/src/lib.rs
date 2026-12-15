@@ -194,6 +194,12 @@ impl KrunfwBindings {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExecutionAdmission {
+    callback: unsafe extern "C" fn(*const c_void, *const u8, *mut u64) -> i32,
+    opaque: usize,
+}
+
 #[derive(Default)]
 struct ContextConfig {
     krunfw: Option<KrunfwBindings>,
@@ -207,6 +213,7 @@ struct ContextConfig {
     tsi_port_map: Option<HashMap<u16, u16>>,
     egress_cidrs: Option<Vec<(std::net::IpAddr, u8)>>,
     control_socket_path: Option<PathBuf>,
+    execution_admission: Option<ExecutionAdmission>,
     vsock_config: VsockConfig,
     #[cfg(feature = "blk")]
     block_cfgs: Vec<BlockDeviceConfig>,
@@ -517,6 +524,7 @@ static CHECKPOINTS: Lazy<Mutex<HashMap<String, StashedCheckpoint>>> =
 struct PreparedSave {
     checkpoint: vmm::VmCheckpoint,
     memory: vmm::snapshot::DeferredMemorySave,
+    limits: Option<vmm::CaptureLimits>,
 }
 
 #[cfg(all(snapshot_supported, deferred_stream_supported))]
@@ -725,23 +733,51 @@ fn decode_portable_manifest(bytes: &[u8]) -> std::io::Result<Vec<vmm::snapshot::
 }
 
 #[cfg(snapshot_supported)]
+fn validate_capture_output(
+    descs: &[vmm::snapshot::MemoryRegionDesc],
+    state: &[u8],
+    layout: &[u8],
+    limits: vmm::CaptureLimits,
+) -> std::io::Result<()> {
+    let memory_bytes = descs
+        .iter()
+        .try_fold(0_u64, |total, desc| total.checked_add(desc.len))
+        .ok_or_else(|| std::io::Error::other("checkpoint memory length overflow"))?;
+    if memory_bytes > limits.memory_bytes
+        || state.len() as u64 > limits.state_bytes
+        || layout.len() as u64 > limits.layout_bytes
+    {
+        return Err(std::io::Error::other(
+            "checkpoint output exceeds its capture limits",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(snapshot_supported)]
 fn publish_portable_save(
     dir: &std::path::Path,
     memory: Option<File>,
     checkpoint: vmm::VmCheckpoint,
     descs: &[vmm::snapshot::MemoryRegionDesc],
     durable: bool,
+    limits: Option<vmm::CaptureLimits>,
 ) -> std::result::Result<(u64, usize), String> {
     let memory_partial = dir.join("memory.bin.partial");
     let checkpoint_partial = dir.join("checkpoint.bin.partial");
     let manifest_partial = dir.join("manifest.bin.partial");
+    let checkpoint_bytes = checkpoint.serialize();
+    let manifest_bytes = encode_portable_manifest(descs);
+    if let Some(limits) = limits {
+        validate_capture_output(descs, &checkpoint_bytes, &manifest_bytes, limits)
+            .map_err(|error| error.to_string())?;
+    }
     if let Some(memory) = memory.as_ref().filter(|_| durable) {
         memory
             .sync_all()
             .map_err(|error| format!("sync memory image: {error}"))?;
     }
 
-    let checkpoint_bytes = checkpoint.serialize();
     let checkpoint_file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -756,7 +792,6 @@ fn publish_portable_save(
             .map_err(|error| format!("sync checkpoint state: {error}"))?;
     }
 
-    let manifest_bytes = encode_portable_manifest(descs);
     let manifest_file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -784,18 +819,51 @@ fn publish_portable_save(
     Ok((vmm::snapshot::memory_image_len(descs), descs.len()))
 }
 
-/// Persist a self-contained VM checkpoint to a newly-created directory. The
-/// manifest is renamed into place last, so a reader never accepts a partial
-/// checkpoint. The VM remains paused on success to let the caller capture its
-/// disks at the same consistency boundary; failures resume it automatically.
-///
-/// A durable save syncs every file before replying. Without `durable` the
-/// files are complete for this host's readers but not yet on disk: the VM is
-/// still paused while the reply is pending, so the sync would stall the guest
-/// on the host disk's flush rate. Only a caller that resumes the VM and copies
-/// the files elsewhere before discarding them should skip it.
 #[cfg(snapshot_supported)]
-fn handle_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, durable: bool) -> String {
+fn parse_capture_limits(arguments: &str) -> std::result::Result<(vmm::CaptureLimits, &str), String> {
+    let mut fields = arguments.splitn(4, char::is_whitespace);
+    let parse_limit = |field: Option<&str>, name: &str| -> std::result::Result<u64, String> {
+        let value = field
+            .ok_or_else(|| format!("capture {name} limit is required"))?
+            .parse::<u64>()
+            .map_err(|_| format!("capture {name} limit must be a positive integer"))?;
+        if value == 0 {
+            return Err(format!("capture {name} limit must be positive"));
+        }
+        Ok(value)
+    };
+    let limits = vmm::CaptureLimits {
+        memory_bytes: parse_limit(fields.next(), "memory")?,
+        state_bytes: parse_limit(fields.next(), "state")?,
+        layout_bytes: parse_limit(fields.next(), "layout")?,
+    };
+    if limits.state_bytes > vmm::MAX_CAPTURE_STATE_BYTES
+        || limits.layout_bytes > vmm::MAX_CAPTURE_LAYOUT_BYTES
+    {
+        return Err("capture state or layout limit exceeds the supported maximum".into());
+    }
+    let directory = fields.next().unwrap_or("").trim();
+    if directory.is_empty() {
+        return Err("snapshot directory is required".into());
+    }
+    Ok((limits, directory))
+}
+
+#[cfg(snapshot_supported)]
+fn handle_save_budget(vmm: &Arc<Mutex<vmm::Vmm>>, arguments: &str, durable: bool) -> String {
+    match parse_capture_limits(arguments) {
+        Ok((limits, directory)) => handle_save(vmm, directory, durable, Some(limits)),
+        Err(error) => format!("ERR EINVAL {error}\n"),
+    }
+}
+
+#[cfg(snapshot_supported)]
+fn handle_save(
+    vmm: &Arc<Mutex<vmm::Vmm>>,
+    dir: &str,
+    durable: bool,
+    limits: Option<vmm::CaptureLimits>,
+) -> String {
     if dir.is_empty() {
         return "ERR EINVAL snapshot dir required\n".to_string();
     }
@@ -811,19 +879,21 @@ fn handle_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, durable: bool) -> String {
             .create_new(true)
             .open(&memory_partial)
             .map_err(|error| format!("create memory image: {error}"))?;
-        #[cfg(unix)]
-        let (checkpoint, descs) = vmm
-            .lock()
-            .unwrap()
-            .checkpoint_frozen_sparse(&mut memory)
-            .map_err(|error| format!("capture VM: {error}"))?;
-        #[cfg(not(unix))]
-        let (checkpoint, descs) = vmm
-            .lock()
-            .unwrap()
-            .checkpoint_frozen(&mut memory)
-            .map_err(|error| format!("capture VM: {error}"))?;
-        publish_portable_save(dir, Some(memory), checkpoint, &descs, durable)
+        let capture = {
+            let mut vmm = vmm.lock().unwrap();
+            match limits {
+                #[cfg(unix)]
+                Some(limits) => vmm.checkpoint_frozen_sparse_bounded(&mut memory, limits),
+                #[cfg(unix)]
+                None => vmm.checkpoint_frozen_sparse(&mut memory),
+                #[cfg(not(unix))]
+                Some(limits) => vmm.checkpoint_frozen_bounded(&mut memory, limits),
+                #[cfg(not(unix))]
+                None => vmm.checkpoint_frozen(&mut memory),
+            }
+        };
+        let (checkpoint, descs) = capture.map_err(|error| format!("capture VM: {error}"))?;
+        publish_portable_save(dir, Some(memory), checkpoint, &descs, durable, limits)
     })();
 
     match result {
@@ -843,11 +913,20 @@ fn handle_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, durable: bool) -> String {
     }
 }
 
-/// `SAVE` for a VM frozen as a fork base: the same self-contained checkpoint,
-/// taken without resuming the VM afterwards or on failure, since its clones
-/// map its RAM.
 #[cfg(all(snapshot_supported, fork_supported, unix))]
-fn handle_save_frozen(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str) -> String {
+fn handle_save_frozen_budget(vmm: &Arc<Mutex<vmm::Vmm>>, arguments: &str) -> String {
+    match parse_capture_limits(arguments) {
+        Ok((limits, directory)) => handle_save_frozen(vmm, directory, Some(limits)),
+        Err(error) => format!("ERR EINVAL {error}\n"),
+    }
+}
+
+#[cfg(all(snapshot_supported, fork_supported, unix))]
+fn handle_save_frozen(
+    vmm: &Arc<Mutex<vmm::Vmm>>,
+    dir: &str,
+    limits: Option<vmm::CaptureLimits>,
+) -> String {
     if dir.is_empty() {
         return "ERR EINVAL snapshot dir required\n".to_string();
     }
@@ -862,12 +941,15 @@ fn handle_save_frozen(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str) -> String {
             .create_new(true)
             .open(&memory_partial)
             .map_err(|error| format!("create memory image: {error}"))?;
-        let (checkpoint, descs) = vmm
-            .lock()
-            .unwrap()
-            .checkpoint_fork_base_sparse(&mut memory)
-            .map_err(|error| format!("capture VM: {error}"))?;
-        publish_portable_save(dir, Some(memory), checkpoint, &descs, true)
+        let capture = {
+            let mut vmm = vmm.lock().unwrap();
+            match limits {
+                Some(limits) => vmm.checkpoint_fork_base_sparse_bounded(&mut memory, limits),
+                None => vmm.checkpoint_fork_base_sparse(&mut memory),
+            }
+        };
+        let (checkpoint, descs) = capture.map_err(|error| format!("capture VM: {error}"))?;
+        publish_portable_save(dir, Some(memory), checkpoint, &descs, true, limits)
     })();
     match result {
         Ok((bytes, regions)) => format!("OK saved ({bytes} bytes, {regions} regions, frozen)\n"),
@@ -878,11 +960,13 @@ fn handle_save_frozen(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str) -> String {
     }
 }
 
-/// Capture a durable CPU/device/RAM boundary without serializing RAM while the
-/// source is paused. The caller stages disk state, resumes the VM, and then
-/// sends `FINISH_SAVE` to write the retained generation.
 #[cfg(all(snapshot_supported, deferred_stream_supported))]
-fn handle_prepare_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, verb: &str) -> String {
+fn handle_prepare_save(
+    vmm: &Arc<Mutex<vmm::Vmm>>,
+    dir: &str,
+    verb: &str,
+    limits: Option<vmm::CaptureLimits>,
+) -> String {
     if dir.is_empty() {
         return "ERR EINVAL snapshot dir required\n".to_string();
     }
@@ -896,27 +980,43 @@ fn handle_prepare_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, verb: &str) -> Str
 
     let capture = {
         let mut vmm = vmm.lock().unwrap();
-        match verb {
+        match (verb, limits) {
+            ("PREPARE_SAVE_HELD_BUDGET", Some(limits)) => {
+                vmm.checkpoint_frozen_held_sparse_bounded(&dir_path, limits)
+            }
+            (_, Some(limits)) => vmm.checkpoint_frozen_deferred_sparse_bounded(&dir_path, limits),
             #[cfg(target_os = "linux")]
-            "PREPARE_SAVE_STOPPING" => vmm.checkpoint_frozen_stopping_sparse(&dir_path),
-            "PREPARE_SAVE_HELD" => vmm.checkpoint_frozen_held_sparse(&dir_path),
+            ("PREPARE_SAVE_STOPPING", None) => vmm.checkpoint_frozen_stopping_sparse(&dir_path),
+            #[cfg(target_os = "linux")]
+            ("PREPARE_SAVE_HELD", None) => vmm.checkpoint_frozen_held_sparse(&dir_path),
             #[cfg(not(target_os = "linux"))]
-            "PREPARE_SAVE_STOPPING" => vmm.checkpoint_frozen_held_sparse(&dir_path),
+            ("PREPARE_SAVE_HELD" | "PREPARE_SAVE_STOPPING", None) => {
+                vmm.checkpoint_frozen_held_sparse(&dir_path)
+            }
             _ => vmm.checkpoint_frozen_deferred_sparse(&dir_path),
         }
     };
     let (checkpoint, memory) = match capture {
         Ok(capture) => capture,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(&dir_path);
             let message = error.to_string();
             if message.contains("deferred durable save requires") {
-                return format!("ERR ENOTSUP {message}\n");
+                return match std::fs::remove_dir_all(&dir_path) {
+                    Ok(()) => format!("ERR ENOTSUP {message}\n"),
+                    Err(cleanup) => format!(
+                        "ERR EIO {message}; declined save cleanup failed: {cleanup}\n"
+                    ),
+                };
             }
+            let _ = std::fs::remove_dir_all(&dir_path);
             return format!("ERR EIO capture VM: {message}\n");
         }
     };
-    preparation.publish(PreparedSave { checkpoint, memory });
+    preparation.publish(PreparedSave {
+        checkpoint,
+        memory,
+        limits,
+    });
     "OK prepared (paused)\n".to_string()
 }
 
@@ -941,6 +1041,7 @@ fn handle_finish_save(dir: &str) -> String {
     let Some(result) = PREPARED_SAVES.finish(
         dir,
         |prepared| -> std::result::Result<(u64, usize), String> {
+            let limits = prepared.limits;
             let memory_partial = dir_path.join("memory.bin.partial");
             let mut memory = std::fs::OpenOptions::new()
                 .write(true)
@@ -951,7 +1052,7 @@ fn handle_finish_save(dir: &str) -> String {
                 .memory
                 .finish(&mut memory)
                 .map_err(|error| format!("serialize retained RAM generation: {error}"))?;
-            publish_portable_save(dir_path, Some(memory), prepared.checkpoint, &descs, true)
+            publish_portable_save(dir_path, Some(memory), prepared.checkpoint, &descs, true, limits)
         },
     ) else {
         return "ERR ENOENT no prepared durable save\n".to_string();
@@ -968,6 +1069,7 @@ fn handle_finish_save(dir: &str) -> String {
 #[cfg(all(snapshot_supported, deferred_stream_supported))]
 fn handle_finish_save_stream<W: Write>(dir: &str, stream: &mut W) -> String {
     let Some(result) = PREPARED_SAVES.finish(dir, |prepared| {
+        let limits = prepared.limits;
         prepared
             .memory
             .finish_stream(stream)
@@ -979,6 +1081,7 @@ fn handle_finish_save_stream<W: Write>(dir: &str, stream: &mut W) -> String {
                     prepared.checkpoint,
                     &descs,
                     true,
+                    limits,
                 )
             })
     }) else {
@@ -998,10 +1101,14 @@ fn handle_finish_save_stream<W: Write>(dir: &str, stream: &mut W) -> String {
 #[cfg(all(snapshot_supported, target_os = "linux", target_arch = "x86_64"))]
 fn handle_finish_save_delta<W: Write>(dir: &str, base: (u64, u64), stream: &mut W) -> String {
     let Some(result) = PREPARED_SAVES.finish(dir, |prepared| {
+        let limits = prepared.limits;
         let state = prepared.checkpoint.serialize();
         let write_header = |descs: &[vmm::snapshot::MemoryRegionDesc], output: &mut W| {
             let layout = encode_portable_manifest(descs);
-            write_checkpoint_stream_header(output, &state, &layout)
+            if let Some(limits) = limits {
+                validate_capture_output(descs, &state, &layout, limits)?;
+            }
+            write_checkpoint_stream_header(output, &state, &layout, limits)
         };
         prepared
             .memory
@@ -1014,6 +1121,7 @@ fn handle_finish_save_delta<W: Write>(dir: &str, base: (u64, u64), stream: &mut 
                     prepared.checkpoint,
                     &descs,
                     true,
+                    limits,
                 )
             })
     }) else {
@@ -1034,12 +1142,16 @@ fn handle_finish_save_delta<W: Write>(dir: &str, base: (u64, u64), stream: &mut 
 ))]
 fn handle_finish_save_sparse<W: Write + AsRawFd>(dir: &str, stream: &mut W) -> String {
     let Some(result) = PREPARED_SAVES.finish(dir, |prepared| {
+        let limits = prepared.limits;
         let state = prepared.checkpoint.serialize();
         #[cfg(target_os = "linux")]
         let socket = stream.as_raw_fd();
         let write_header = |descs: &[vmm::snapshot::MemoryRegionDesc], output: &mut W| {
             let layout = encode_portable_manifest(descs);
-            write_checkpoint_stream_header(output, &state, &layout)
+            if let Some(limits) = limits {
+                validate_capture_output(descs, &state, &layout, limits)?;
+            }
+            write_checkpoint_stream_header(output, &state, &layout, limits)
         };
         #[cfg(target_os = "linux")]
         let saved = prepared.memory.finish_sparse_stream_with_header_to_socket(
@@ -1060,6 +1172,7 @@ fn handle_finish_save_sparse<W: Write + AsRawFd>(dir: &str, stream: &mut W) -> S
                     prepared.checkpoint,
                     &descs,
                     true,
+                    limits,
                 )
             })
     }) else {
@@ -1082,10 +1195,11 @@ fn write_checkpoint_stream_header(
     output: &mut impl Write,
     state: &[u8],
     layout: &[u8],
+    limits: Option<vmm::CaptureLimits>,
 ) -> std::io::Result<()> {
-    const MAX_STATE: usize = 16 * 1024 * 1024;
-    const MAX_LAYOUT: usize = 1024 * 1024;
-    if state.is_empty() || layout.is_empty() || state.len() > MAX_STATE || layout.len() > MAX_LAYOUT
+    let max_state = limits.map_or(16 * 1024 * 1024, |limits| limits.state_bytes as usize);
+    let max_layout = vmm::MAX_CAPTURE_LAYOUT_BYTES as usize;
+    if state.is_empty() || layout.is_empty() || state.len() > max_state || layout.len() > max_layout
     {
         return Err(std::io::Error::other(
             "checkpoint stream metadata exceeds bounds",
@@ -1886,8 +2000,11 @@ fn build_restore_ctx_with_memory_mode(
             vmm::snapshot::map_guest_memory_file_forkable(&descs, &memory_file)
                 .map_err(|e| format!("promote portable guest memory: {e}"))?
         } else {
-            vmm::snapshot::map_guest_memory_file(&descs, &memory_file)
-                .map_err(|e| format!("map guest memory: {e}"))?
+            let memory = vmm::snapshot::map_guest_memory_file(&descs, &memory_file)
+                .map_err(|e| format!("map guest memory: {e}"))?;
+            #[cfg(not(feature = "tee"))]
+            devices::virtio::balloon::register_owned_guest_ram_file(&memory_file);
+            memory
         };
         #[cfg(target_os = "macos")]
         let guest_memory = vmm::snapshot::map_owned_macos_memory_file(&descs, &memory_file)
@@ -2032,10 +2149,15 @@ fn lazy_ram_unready(verb: &str) -> Option<String> {
             | "SAVE"
             | "SAVE_UNSYNCED"
             | "SAVE_FROZEN"
+            | "SAVE_BUDGET"
+            | "SAVE_UNSYNCED_BUDGET"
+            | "SAVE_FROZEN_BUDGET"
             | "PREPARE_SAVE"
             | "PREPARE_SAVE_HELD"
             | "PREPARE_SAVE_STOPPING"
             | "PREPARE_SAVE_LAYERED"
+            | "PREPARE_SAVE_BUDGET"
+            | "PREPARE_SAVE_HELD_BUDGET"
             | "FINISH_SAVE"
             | "FINISH_SAVE_STREAM"
             | "FINISH_SAVE_SPARSE"
@@ -2054,7 +2176,37 @@ fn lazy_ram_unready(verb: &str) -> Option<String> {
     None
 }
 
-fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) {
+fn handle_execution_admission(input: &str, admission: Option<ExecutionAdmission>) -> String {
+    let mut session = [0_u8; 16];
+    if input.len() != session.len() * 2 || !input.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return "ERR EINVAL session\n".into();
+    }
+    let Some(admission) = admission else {
+        return "ERR EACCES lease\n".into();
+    };
+    for (index, byte) in session.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&input[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    let mut deadline = 0;
+    let result = unsafe {
+        (admission.callback)(
+            admission.opaque as *const c_void,
+            session.as_ptr(),
+            &mut deadline,
+        )
+    };
+    if result == 0 {
+        format!("OK LEASE {deadline}\n")
+    } else {
+        "ERR EACCES lease\n".into()
+    }
+}
+
+fn handle_control_stream(
+    mut stream: ControlStream,
+    vmm: &Arc<Mutex<vmm::Vmm>>,
+    admission: Option<ExecutionAdmission>,
+) {
     let response = match read_control_command(&mut stream) {
         Ok(buf) if buf.is_empty() => "ERR EINVAL empty command\n".to_string(),
         Ok(buf) => {
@@ -2071,6 +2223,7 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
             let lazy_ram = lazy_ram_unready(&verb);
             match verb.as_str() {
                 _ if lazy_ram.is_some() => format!("ERR EIO {}\n", lazy_ram.unwrap()),
+                "LEASE_ADMIT" => handle_execution_admission(_arg, admission),
                 #[cfg(all(
                     any(target_os = "linux", target_os = "macos"),
                     any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -2150,6 +2303,8 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                 },
                 #[cfg(all(snapshot_supported, deferred_stream_supported))]
                 "SAVE_CAPABILITIES" => "OK deferred-stream-v1\n".to_string(),
+                #[cfg(snapshot_supported)]
+                "CAPTURE_BUDGET_CAPABILITIES" => "OK capture-budget-v1\n".to_string(),
                 #[cfg(all(
                     snapshot_supported,
                     any(
@@ -2261,21 +2416,29 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                 // stash (one-shot) since the captured state is moved into KVM.
                 #[cfg(snapshot_supported)]
                 "RESTORE" => handle_restore(vmm, _arg),
-                // SAVE <dir>: write a self-contained, process-independent VM
-                // checkpoint and leave the VM paused so the caller can capture
-                // disk state from the same boundary.
                 #[cfg(snapshot_supported)]
-                "SAVE" => handle_save(vmm, _arg, true),
-                // SAVE_UNSYNCED <dir>: SAVE without syncing its files, for a
-                // caller that resumes the VM and packs them into a durable
-                // artifact of its own. The source resumes after the RAM copy
-                // instead of after the host disk flushes it.
+                "SAVE" => handle_save(vmm, _arg, true, None),
                 #[cfg(snapshot_supported)]
-                "SAVE_UNSYNCED" => handle_save(vmm, _arg, false),
-                // SAVE_FROZEN <dir>: SAVE for a VM frozen as a fork base. It
-                // stays frozen whatever happens, since its clones map its RAM.
+                "SAVE_UNSYNCED" => handle_save(vmm, _arg, false, None),
                 #[cfg(all(snapshot_supported, fork_supported, unix))]
-                "SAVE_FROZEN" => handle_save_frozen(vmm, _arg),
+                "SAVE_FROZEN" => handle_save_frozen(vmm, _arg, None),
+                // SAVE_BUDGET <memory> <state> <layout> <dir>: write a
+                // bounded, process-independent checkpoint and leave the VM
+                // paused so the caller can capture disk state at the boundary.
+                #[cfg(snapshot_supported)]
+                "SAVE_BUDGET" => handle_save_budget(vmm, _arg, true),
+                // SAVE_UNSYNCED_BUDGET <memory> <state> <layout> <dir>: SAVE
+                // without syncing its files, for a caller that resumes the VM
+                // and packs them into a durable artifact of its own. The source
+                // resumes after the RAM copy instead of after the host disk
+                // flushes it.
+                #[cfg(snapshot_supported)]
+                "SAVE_UNSYNCED_BUDGET" => handle_save_budget(vmm, _arg, false),
+                // SAVE_FROZEN_BUDGET <memory> <state> <layout> <dir>: SAVE for
+                // a VM frozen as a fork base. It stays frozen whatever happens,
+                // since its clones map its RAM.
+                #[cfg(all(snapshot_supported, fork_supported, unix))]
+                "SAVE_FROZEN_BUDGET" => handle_save_frozen_budget(vmm, _arg),
                 // SHARE_ADD <tag> <name> <host dir>: attach a host directory to
                 // the live virtio-fs device <tag> under <name>, while it runs.
                 #[cfg(all(
@@ -2297,10 +2460,6 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                     not(any(feature = "tee", feature = "aws-nitro"))
                 ))]
                 "SHARE_LIST" => handle_share_list(_arg),
-                // PREPARE_SAVE captures an immutable COW RAM generation and
-                // leaves the VM paused only for caller-side disk staging.
-                // After RESUME, FINISH_SAVE persists that retained generation;
-                // CANCEL_SAVE releases it after a caller-side failure.
                 #[cfg(all(snapshot_supported, deferred_stream_supported))]
                 // PREPARE_SAVE_LAYERED is PREPARE_SAVE only for RAM that is a
                 // layered generation, whose capture leaves device windows in
@@ -2319,15 +2478,24 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                 // is captured only to be written, so no unchanged page is
                 // copied to keep its extents few enough to map.
                 "PREPARE_SAVE" | "PREPARE_SAVE_HELD" | "PREPARE_SAVE_STOPPING"
-                | "PREPARE_SAVE_LAYERED" => {
-                    let response = handle_prepare_save(vmm, _arg, &verb);
+                | "PREPARE_SAVE_LAYERED" | "PREPARE_SAVE_BUDGET" | "PREPARE_SAVE_HELD_BUDGET" => {
+                    let (save_dir, response) = if verb.ends_with("_BUDGET") {
+                        match parse_capture_limits(_arg) {
+                            Ok((limits, dir)) => {
+                                (dir, handle_prepare_save(vmm, dir, &verb, Some(limits)))
+                            }
+                            Err(error) => ("", format!("ERR EINVAL {error}\n")),
+                        }
+                    } else {
+                        (_arg, handle_prepare_save(vmm, _arg, &verb, None))
+                    };
                     if let Err(error) = write_prepared_save_reply(&mut stream, &response, || {
                         // The control listener is serial: no later command can
                         // consume this preparation before reply delivery ends.
                         if let Err(error) = vmm.lock().unwrap().resume() {
                             error!("resume after disconnected checkpoint preparation: {error}");
                         }
-                        let cancelled = handle_cancel_save(_arg);
+                        let cancelled = handle_cancel_save(save_dir);
                         if !cancelled.starts_with("OK ") {
                             error!("cancel disconnected checkpoint preparation: {cancelled}");
                         }
@@ -2445,6 +2613,28 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
 mod control_command_tests {
     use super::*;
 
+    #[cfg(snapshot_supported)]
+    #[test]
+    fn capture_limit_command_requires_bounded_components_and_keeps_path_tail() {
+        let (limits, directory) =
+            parse_capture_limits("4096 64 32 /capture path with spaces").unwrap();
+        assert_eq!(limits.memory_bytes, 4096);
+        assert_eq!(limits.state_bytes, 64);
+        assert_eq!(limits.layout_bytes, 32);
+        assert_eq!(directory, "/capture path with spaces");
+
+        for invalid in [
+            "0 64 32 /capture",
+            "4096 0 32 /capture",
+            "4096 64 0 /capture",
+            "4096 67108865 32 /capture",
+            "4096 64 1048577 /capture",
+            "4096 64 32",
+        ] {
+            assert!(parse_capture_limits(invalid).is_err(), "{invalid}");
+        }
+    }
+
     #[cfg(feature = "blk")]
     #[test]
     fn disk_growth_command_requires_an_exact_aligned_capacity() {
@@ -2540,19 +2730,19 @@ mod control_command_tests {
     #[test]
     fn sparse_checkpoint_header_is_bounded_and_explicitly_framed() {
         let mut output = Vec::new();
-        write_checkpoint_stream_header(&mut output, b"cpu", b"layout").unwrap();
+        write_checkpoint_stream_header(&mut output, b"cpu", b"layout", None).unwrap();
         assert_eq!(&output[..8], b"SMOLCKS1");
         assert_eq!(u32::from_le_bytes(output[8..12].try_into().unwrap()), 3);
         assert_eq!(u32::from_le_bytes(output[12..16].try_into().unwrap()), 6);
         assert_eq!(&output[16..], b"cpulayout");
         for (state, layout) in [(b"".as_slice(), b"layout".as_slice()), (b"cpu", b"")] {
             let mut output = Vec::new();
-            assert!(write_checkpoint_stream_header(&mut output, state, layout).is_err());
+            assert!(write_checkpoint_stream_header(&mut output, state, layout, None).is_err());
             assert!(output.is_empty());
         }
         let mut output = Vec::new();
         assert!(
-            write_checkpoint_stream_header(&mut output, b"cpu", &vec![0; 1024 * 1024 + 1]).is_err()
+            write_checkpoint_stream_header(&mut output, b"cpu", &vec![0; 1024 * 1024 + 1], None).is_err()
         );
         assert!(output.is_empty());
     }
@@ -2716,7 +2906,11 @@ mod control_command_tests {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn start_control_socket(path: PathBuf, vmm: Arc<Mutex<vmm::Vmm>>) -> std::io::Result<()> {
+fn start_control_socket(
+    path: PathBuf,
+    vmm: Arc<Mutex<vmm::Vmm>>,
+    admission: Option<ExecutionAdmission>,
+) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&path);
     let address = utils::SocketPath::new(&path)?;
     let listener = UnixListener::bind(address.path())?;
@@ -2726,7 +2920,7 @@ fn start_control_socket(path: PathBuf, vmm: Arc<Mutex<vmm::Vmm>>) -> std::io::Re
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => handle_control_stream(stream, &vmm),
+                    Ok(stream) => handle_control_stream(stream, &vmm, admission),
                     Err(e) => {
                         error!("control socket accept failed: {e}");
                         break;
@@ -2743,7 +2937,11 @@ fn start_control_socket(path: PathBuf, vmm: Arc<Mutex<vmm::Vmm>>) -> std::io::Re
 /// `path`, which a client reads to discover where to connect — keeping the
 /// `krun_set_control_socket(path)` C API identical across platforms.
 #[cfg(target_os = "windows")]
-fn start_control_socket(path: PathBuf, vmm: Arc<Mutex<vmm::Vmm>>) -> std::io::Result<()> {
+fn start_control_socket(
+    path: PathBuf,
+    vmm: Arc<Mutex<vmm::Vmm>>,
+    admission: Option<ExecutionAdmission>,
+) -> std::io::Result<()> {
     use std::net::TcpListener;
 
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -2755,7 +2953,7 @@ fn start_control_socket(path: PathBuf, vmm: Arc<Mutex<vmm::Vmm>>) -> std::io::Re
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => handle_control_stream(stream, &vmm),
+                    Ok(stream) => handle_control_stream(stream, &vmm, admission),
                     Err(e) => {
                         error!("control socket accept failed: {e}");
                         break;
@@ -4747,6 +4945,40 @@ pub extern "C" fn krun_get_shutdown_eventfd(ctx_id: u32) -> i32 {
     }
 }
 
+/// Register admission on this context's existing control socket. The callback runs
+/// without the VMM mutex and must not unwind. Its opaque pointer must remain valid
+/// until the process exits; replacing or freeing it while control runs is invalid.
+///
+/// # Safety
+/// `opaque` must refer to thread-safe state and `callback` must accept a readable
+/// 16-byte session and writable u64 deadline for the duration of each call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krun_set_execution_admission(
+    ctx_id: u32,
+    callback: Option<unsafe extern "C" fn(*const c_void, *const u8, *mut u64) -> i32>,
+    opaque: *const c_void,
+) -> i32 {
+    let Some(callback) = callback else {
+        return -libc::EINVAL;
+    };
+    if opaque.is_null() {
+        return -libc::EINVAL;
+    }
+    match CTX_MAP.lock().unwrap().entry(ctx_id) {
+        Entry::Occupied(mut config) => {
+            if config.get().execution_admission.is_some() {
+                return -libc::EALREADY;
+            }
+            config.get_mut().execution_admission = Some(ExecutionAdmission {
+                callback,
+                opaque: opaque as usize,
+            });
+            KRUN_SUCCESS
+        }
+        Entry::Vacant(_) => -libc::ENOENT,
+    }
+}
+
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn krun_set_control_socket(ctx_id: u32, c_socket_path: *const c_char) -> i32 {
@@ -6214,7 +6446,11 @@ pub extern "C" fn krun_start_enter(ctx_id: u32) -> i32 {
 
     #[cfg(any(unix, target_os = "windows"))]
     if let Some(control_socket_path) = ctx_cfg.control_socket_path.take()
-        && let Err(e) = start_control_socket(control_socket_path, _vmm.clone())
+        && let Err(e) = start_control_socket(
+            control_socket_path,
+            _vmm.clone(),
+            ctx_cfg.execution_admission,
+        )
     {
         error!("Unable to start control socket: {e}");
         return -libc::EINVAL;

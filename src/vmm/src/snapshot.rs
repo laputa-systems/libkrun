@@ -601,6 +601,30 @@ pub fn write_guest_memory_sparse_with_windows(
     Ok(descs)
 }
 
+/// [`write_guest_memory_sparse_with_windows`] with a logical file-size ceiling.
+#[cfg(unix)]
+pub fn write_guest_memory_sparse_with_windows_bounded(
+    mem: &GuestMemoryMmap,
+    out: &mut File,
+    device_windows_from: Option<GuestAddress>,
+    max_bytes: u64,
+) -> io::Result<Vec<MemoryRegionDesc>> {
+    let start = out.stream_position()?;
+    let logical_bytes = mem.iter().try_fold(0_u64, |total, region| {
+        total.checked_add(region.len())
+    });
+    let end = logical_bytes
+        .and_then(|bytes| start.checked_add(bytes))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory image too large"))?;
+    if end > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("memory image requires {end} bytes, limit is {max_bytes}"),
+        ));
+    }
+    write_guest_memory_sparse_with_windows(mem, out, device_windows_from)
+}
+
 /// Copy a device window through `process_vm_readv` on this process, which
 /// reports a page mapped past its file's end as unreadable instead of raising
 /// SIGBUS. Unreadable pages are written as zeros.
@@ -5280,6 +5304,38 @@ mod tests {
             image == expected,
             "window pages past EOF must save as zeros"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_sparse_save_rejects_before_writing_or_extending_the_file() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "krun-bounded-sparse-{}-{nonce}",
+            std::process::id()
+        ));
+        let mut output = File::create(&path).unwrap();
+
+        let error = write_guest_memory_sparse_with_windows_bounded(
+            &memory,
+            &mut output,
+            None,
+            4095,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(output.metadata().unwrap().len(), 0);
+
+        write_guest_memory_sparse_with_windows_bounded(&memory, &mut output, None, 4096).unwrap();
+        assert_eq!(output.metadata().unwrap().len(), 4096);
+        drop(output);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

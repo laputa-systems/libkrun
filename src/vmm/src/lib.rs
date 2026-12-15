@@ -275,6 +275,68 @@ pub struct VmCheckpoint {
     pub memory_growth: Option<memory_topology::MemoryGrowthTopology>,
 }
 
+/// Logical byte ceilings for one durable checkpoint capture.
+#[cfg(snapshot_supported)]
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureLimits {
+    /// Maximum logical guest-memory image length.
+    pub memory_bytes: u64,
+    /// Maximum serialized VM, vCPU, and device state length.
+    pub state_bytes: u64,
+    /// Maximum serialized memory-layout length.
+    pub layout_bytes: u64,
+}
+
+#[cfg(snapshot_supported)]
+impl CaptureLimits {
+    fn validate(self, checkpoint: &VmCheckpoint, memory: &GuestMemoryMmap) -> Result<()> {
+        use vm_memory::{GuestMemory, GuestMemoryRegion};
+
+        let region_count = memory.iter().count();
+        if region_count == 0 || region_count > MAX_CAPTURE_MEMORY_REGIONS {
+            return Err(Error::Snapshot(format!(
+                "checkpoint memory has {region_count} regions, maximum is {MAX_CAPTURE_MEMORY_REGIONS}"
+            )));
+        }
+        let memory_bytes = memory.iter().try_fold(0_u64, |total, region| {
+            total.checked_add(region.len())
+        });
+        let memory_bytes = memory_bytes
+            .ok_or_else(|| Error::Snapshot("checkpoint memory length overflow".into()))?;
+        let layout_bytes = 16_u64
+            .checked_add((region_count as u64).checked_mul(16).ok_or_else(|| {
+                Error::Snapshot("checkpoint layout length overflow".into())
+            })?)
+            .ok_or_else(|| Error::Snapshot("checkpoint layout length overflow".into()))?;
+        let state_bytes = checkpoint.serialize().len() as u64;
+        if self.memory_bytes == 0
+            || self.state_bytes == 0
+            || self.state_bytes > MAX_CAPTURE_STATE_BYTES
+            || self.layout_bytes == 0
+            || self.layout_bytes > MAX_CAPTURE_LAYOUT_BYTES
+            || memory_bytes > self.memory_bytes
+            || state_bytes > self.state_bytes
+            || layout_bytes > self.layout_bytes
+        {
+            return Err(Error::Snapshot(format!(
+                "checkpoint boundary requires {memory_bytes} memory, {state_bytes} state, and {layout_bytes} layout bytes; limits are {}, {}, and {}",
+                self.memory_bytes, self.state_bytes, self.layout_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Maximum checkpoint state accepted by the portable checkpoint reader.
+#[cfg(snapshot_supported)]
+pub const MAX_CAPTURE_STATE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum checkpoint memory layout accepted by the portable checkpoint reader.
+#[cfg(snapshot_supported)]
+pub const MAX_CAPTURE_LAYOUT_BYTES: u64 = 1024 * 1024;
+/// Maximum checkpoint memory regions accepted by the portable checkpoint reader.
+#[cfg(snapshot_supported)]
+pub const MAX_CAPTURE_MEMORY_REGIONS: usize = 4096;
+
 /// Leads a checkpoint written by the macOS backend. Its VM and vCPU sections
 /// are HVF-shaped, so another backend must translate them rather than parse
 /// them. A blob without the tag is native to the backend reading it. Read as
@@ -1710,7 +1772,19 @@ impl Vmm {
         &mut self,
         mem_out: &mut W,
     ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
-        self.checkpoint_frozen_with(|memory| snapshot::write_guest_memory(memory, mem_out))
+        self.checkpoint_frozen_with(None, |memory| snapshot::write_guest_memory(memory, mem_out))
+    }
+
+    /// [`Self::checkpoint_frozen`] with limits checked before RAM is written.
+    #[cfg(snapshot_supported)]
+    pub fn checkpoint_frozen_bounded<W: std::io::Write>(
+        &mut self,
+        mem_out: &mut W,
+        limits: CaptureLimits,
+    ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
+        self.checkpoint_frozen_with(Some(limits), |memory| {
+            snapshot::write_guest_memory(memory, mem_out)
+        })
     }
 
     /// Durable checkpoint variant that preserves sparse guest-RAM extents.
@@ -1719,16 +1793,48 @@ impl Vmm {
         &mut self,
         mem_out: &mut std::fs::File,
     ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
+        self.checkpoint_frozen_sparse_with_limits(mem_out, None)
+    }
+
+    /// [`Self::checkpoint_frozen_sparse`] with limits checked before file writes.
+    #[cfg(all(snapshot_supported, unix))]
+    pub fn checkpoint_frozen_sparse_bounded(
+        &mut self,
+        mem_out: &mut std::fs::File,
+        limits: CaptureLimits,
+    ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
+        self.checkpoint_frozen_sparse_with_limits(mem_out, Some(limits))
+    }
+
+    #[cfg(all(snapshot_supported, unix))]
+    fn checkpoint_frozen_sparse_with_limits(
+        &mut self,
+        mem_out: &mut std::fs::File,
+        limits: Option<CaptureLimits>,
+    ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
         #[cfg(target_os = "linux")]
         if self.layered_ram.is_some() {
-            return self.checkpoint_frozen_layered_sparse(mem_out);
+            return self.checkpoint_frozen_layered_sparse(mem_out, limits);
         }
         #[cfg(target_os = "linux")]
         let device_windows_from = Some(self.device_windows_start());
         #[cfg(not(target_os = "linux"))]
         let device_windows_from = None;
-        self.checkpoint_frozen_with(|memory| {
-            snapshot::write_guest_memory_sparse_with_windows(memory, mem_out, device_windows_from)
+        self.checkpoint_frozen_with(limits, |memory| {
+            if let Some(limits) = limits {
+                snapshot::write_guest_memory_sparse_with_windows_bounded(
+                    memory,
+                    mem_out,
+                    device_windows_from,
+                    limits.memory_bytes,
+                )
+            } else {
+                snapshot::write_guest_memory_sparse_with_windows(
+                    memory,
+                    mem_out,
+                    device_windows_from,
+                )
+            }
         })
     }
 
@@ -1746,16 +1852,18 @@ impl Vmm {
     fn checkpoint_frozen_layered_sparse(
         &mut self,
         mem_out: &mut std::fs::File,
+        limits: Option<CaptureLimits>,
     ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
         self.pause()?;
         let capture = (|| {
-            self.quiesce_devices()?;
+            let checkpoint = self.capture_paused_state(limits)?;
             let generation = self
                 .capture_layered_ram(false)?
                 .ok_or_else(|| Error::Snapshot("VM has no layered RAM".to_string()))?;
-            self.capture_paused(|_| {
-                snapshot::DeferredMemorySave::from_layered(generation).finish(mem_out)
-            })
+            let regions = snapshot::DeferredMemorySave::from_layered(generation)
+                .finish(mem_out)
+                .map_err(|e| Error::Snapshot(format!("guest-memory dump: {e}")))?;
+            Ok((checkpoint, regions))
         })();
         if capture.is_err() {
             self.rearm_devices();
@@ -1773,6 +1881,25 @@ impl Vmm {
         &mut self,
         mem_out: &mut std::fs::File,
     ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
+        self.checkpoint_fork_base_sparse_with_limits(mem_out, None)
+    }
+
+    /// [`Self::checkpoint_fork_base_sparse`] with limits checked before file writes.
+    #[cfg(all(snapshot_supported, fork_supported, unix))]
+    pub fn checkpoint_fork_base_sparse_bounded(
+        &mut self,
+        mem_out: &mut std::fs::File,
+        limits: CaptureLimits,
+    ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
+        self.checkpoint_fork_base_sparse_with_limits(mem_out, Some(limits))
+    }
+
+    #[cfg(all(snapshot_supported, fork_supported, unix))]
+    fn checkpoint_fork_base_sparse_with_limits(
+        &mut self,
+        mem_out: &mut std::fs::File,
+        limits: Option<CaptureLimits>,
+    ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)> {
         if self.run_state != VmmRunState::Paused || !self.devices_quiesced {
             return Err(Error::Snapshot(
                 "VM is not frozen as a fork base".to_string(),
@@ -1782,8 +1909,21 @@ impl Vmm {
         let device_windows_from = Some(self.device_windows_start());
         #[cfg(not(target_os = "linux"))]
         let device_windows_from = None;
-        self.capture_paused(|memory| {
-            snapshot::write_guest_memory_sparse_with_windows(memory, mem_out, device_windows_from)
+        self.capture_paused(limits, |memory| {
+            if let Some(limits) = limits {
+                snapshot::write_guest_memory_sparse_with_windows_bounded(
+                    memory,
+                    mem_out,
+                    device_windows_from,
+                    limits.memory_bytes,
+                )
+            } else {
+                snapshot::write_guest_memory_sparse_with_windows(
+                    memory,
+                    mem_out,
+                    device_windows_from,
+                )
+            }
         })
     }
 
@@ -1796,7 +1936,17 @@ impl Vmm {
         &mut self,
         generation_dir: &std::path::Path,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
-        self.checkpoint_frozen_deferred_sparse_with(generation_dir, false, false)
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, false, false, None)
+    }
+
+    /// [`Self::checkpoint_frozen_deferred_sparse`] with limits checked before RAM generation work.
+    #[cfg(all(snapshot_supported, deferred_stream_supported))]
+    pub fn checkpoint_frozen_deferred_sparse_bounded(
+        &mut self,
+        generation_dir: &std::path::Path,
+        limits: CaptureLimits,
+    ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, false, false, Some(limits))
     }
 
     /// [`Self::checkpoint_frozen_deferred_sparse`] for a caller that keeps the
@@ -1808,7 +1958,7 @@ impl Vmm {
         &mut self,
         generation_dir: &std::path::Path,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
-        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true, false)
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true, false, None)
     }
 
     /// [`Self::checkpoint_frozen_held_sparse`] for a caller that stops the VM
@@ -1820,7 +1970,17 @@ impl Vmm {
         &mut self,
         generation_dir: &std::path::Path,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
-        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true, true)
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true, true, None)
+    }
+
+    /// [`Self::checkpoint_frozen_held_sparse`] with limits checked before RAM generation work.
+    #[cfg(all(snapshot_supported, deferred_stream_supported))]
+    pub fn checkpoint_frozen_held_sparse_bounded(
+        &mut self,
+        generation_dir: &std::path::Path,
+        limits: CaptureLimits,
+    ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true, false, Some(limits))
     }
 
     #[cfg(all(snapshot_supported, deferred_stream_supported))]
@@ -1830,6 +1990,7 @@ impl Vmm {
         // Only Linux can fall back to reading a held VM's RAM in place.
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] held: bool,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] stopping: bool,
+        limits: Option<CaptureLimits>,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
         self.pause()?;
         let capture = (|| {
@@ -1841,6 +2002,21 @@ impl Vmm {
                 .validate_migration_clock(&vm_state, &vcpu_states)
                 .map_err(Error::Vm)?;
             let devices = self.snapshot_devices();
+            #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+            let ioapic = self.intc.lock().unwrap().save_state();
+            #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
+            let ioapic = None;
+            let checkpoint = VmCheckpoint {
+                vm_state,
+                vcpu_states,
+                devices,
+                ioapic,
+                cpu_growth: self.snapshot_cpu_growth(),
+                memory_growth: self.snapshot_memory_growth(),
+            };
+            if let Some(limits) = limits {
+                limits.validate(&checkpoint, &self.guest_memory)?;
+            }
             #[cfg(target_os = "linux")]
             let layered_generation = self.capture_layered_ram(stopping)?;
             #[cfg(target_os = "linux")]
@@ -1897,21 +2073,7 @@ impl Vmm {
                 .map_err(|error| {
                 Error::Snapshot(format!("retain COW guest-memory generation: {error}"))
             })?;
-            #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-            let ioapic = self.intc.lock().unwrap().save_state();
-            #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
-            let ioapic = None;
-            Ok((
-                VmCheckpoint {
-                    vm_state,
-                    vcpu_states,
-                    devices,
-                    ioapic,
-                    cpu_growth: self.snapshot_cpu_growth(),
-                    memory_growth: self.snapshot_memory_growth(),
-                },
-                memory,
-            ))
+            Ok((checkpoint, memory))
         })();
 
         if capture.is_err() {
@@ -1924,13 +2086,14 @@ impl Vmm {
     #[cfg(snapshot_supported)]
     fn checkpoint_frozen_with<F>(
         &mut self,
+        limits: Option<CaptureLimits>,
         dump_memory: F,
     ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)>
     where
         F: FnOnce(&GuestMemoryMmap) -> std::io::Result<Vec<snapshot::MemoryRegionDesc>>,
     {
         self.pause()?;
-        let capture = self.capture_paused(dump_memory);
+        let capture = self.capture_paused(limits, dump_memory);
 
         if capture.is_err() {
             // Preserve the pre-SAVE behavior on capture errors: a failed
@@ -1946,38 +2109,44 @@ impl Vmm {
     #[cfg(snapshot_supported)]
     fn capture_paused<F>(
         &mut self,
+        limits: Option<CaptureLimits>,
         dump_memory: F,
     ) -> Result<(VmCheckpoint, Vec<snapshot::MemoryRegionDesc>)>
     where
         F: FnOnce(&GuestMemoryMmap) -> std::io::Result<Vec<snapshot::MemoryRegionDesc>>,
     {
-        (|| {
-            self.quiesce_devices()?;
-            let vcpu_states = self.save_vcpu_states()?;
-            let vm_state = self.save_vm_state()?;
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            self.vm
-                .validate_migration_clock(&vm_state, &vcpu_states)
-                .map_err(Error::Vm)?;
-            let devices = self.snapshot_devices();
-            let mem_descs = dump_memory(&self.guest_memory)
-                .map_err(|e| Error::Snapshot(format!("guest-memory dump: {e}")))?;
-            #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-            let ioapic = self.intc.lock().unwrap().save_state();
-            #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
-            let ioapic = None;
-            Ok((
-                VmCheckpoint {
-                    vm_state,
-                    vcpu_states,
-                    devices,
-                    ioapic,
-                    cpu_growth: self.snapshot_cpu_growth(),
-                    memory_growth: self.snapshot_memory_growth(),
-                },
-                mem_descs,
-            ))
-        })()
+        let checkpoint = self.capture_paused_state(limits)?;
+        let mem_descs = dump_memory(&self.guest_memory)
+            .map_err(|e| Error::Snapshot(format!("guest-memory dump: {e}")))?;
+        Ok((checkpoint, mem_descs))
+    }
+
+    #[cfg(snapshot_supported)]
+    fn capture_paused_state(&mut self, limits: Option<CaptureLimits>) -> Result<VmCheckpoint> {
+        self.quiesce_devices()?;
+        let vcpu_states = self.save_vcpu_states()?;
+        let vm_state = self.save_vm_state()?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        self.vm
+            .validate_migration_clock(&vm_state, &vcpu_states)
+            .map_err(Error::Vm)?;
+        let devices = self.snapshot_devices();
+        #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+        let ioapic = self.intc.lock().unwrap().save_state();
+        #[cfg(not(all(target_arch = "x86_64", target_os = "windows")))]
+        let ioapic = None;
+        let checkpoint = VmCheckpoint {
+            vm_state,
+            vcpu_states,
+            devices,
+            ioapic,
+            cpu_growth: self.snapshot_cpu_growth(),
+            memory_growth: self.snapshot_memory_growth(),
+        };
+        if let Some(limits) = limits {
+            limits.validate(&checkpoint, &self.guest_memory)?;
+        }
+        Ok(checkpoint)
     }
 
     /// Restore a VM from a [`VmCheckpoint`] and its guest-memory image onto this

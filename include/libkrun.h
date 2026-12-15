@@ -1174,6 +1174,13 @@ int32_t krun_set_console_output(uint32_t ctx_id, const char *c_filepath);
  */
 int32_t krun_set_control_socket(uint32_t ctx_id, const char *c_socket_path);
 
+/* The callback runs without the VMM mutex and must not unwind. The opaque state
+ * must be thread-safe and remain valid until process exit. Session points to 16
+ * readable bytes and deadline to a writable suspend-inclusive absolute ns value.
+ * Return 0 only for acknowledged authority, or a negative errno. Set once/context. */
+typedef int32_t (*krun_execution_admission_fn)(const void *, const uint8_t *, uint64_t *);
+int32_t krun_set_execution_admission(uint32_t ctx_id, krun_execution_admission_fn callback, const void *opaque);
+
 /* Provide portable snapshot RAM through an O_RDONLY regular-file descriptor.
  * Duplicates fd; the caller remains responsible for closing its descriptor.
  * Linux branchable restore only: RAM is copied into private sealable memfds.
