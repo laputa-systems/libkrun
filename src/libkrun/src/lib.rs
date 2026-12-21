@@ -27,6 +27,7 @@ use std::env;
 use std::ffi::CString;
 use std::ffi::{CStr, c_void};
 use std::fs::File;
+use std::io;
 use std::io::IsTerminal;
 #[cfg(snapshot_supported)]
 use std::io::Write;
@@ -42,7 +43,7 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::LazyLock;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 // Arc is used by the (Unix-only) control-socket / vsock paths and by the
 // snapshot checkpoint/restore handlers (the latter now also on Windows/WHP).
 #[cfg(any(not(target_os = "windows"), snapshot_supported))]
@@ -2202,12 +2203,101 @@ fn handle_execution_admission(input: &str, admission: Option<ExecutionAdmission>
     }
 }
 
+fn control_admission_reply(
+    command: &[u8],
+    admission: Option<ExecutionAdmission>,
+) -> Option<String> {
+    let command = String::from_utf8_lossy(command);
+    let mut parts = command.trim().splitn(2, char::is_whitespace);
+    if !parts.next()?.eq_ignore_ascii_case("LEASE_ADMIT") {
+        return None;
+    }
+    let session = parts.next().map(str::trim).unwrap_or("");
+    Some(handle_execution_admission(session, admission))
+}
+
+const CONTROL_READERS: usize = 32;
+
+struct ControlReader(Arc<AtomicUsize>);
+
+impl Drop for ControlReader {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_control<S, I, F>(incoming: I, admission: Option<ExecutionAdmission>, mut serial: F)
+where
+    S: io::Read + io::Write + Send + 'static,
+    I: IntoIterator<Item = io::Result<S>>,
+    F: FnMut(S, io::Result<Vec<u8>>) + Send + 'static,
+{
+    let (queue, commands) =
+        std::sync::mpsc::sync_channel::<(S, Option<io::Result<Vec<u8>>>)>(CONTROL_READERS);
+    let worker = std::thread::Builder::new()
+        .name("krun control serial".into())
+        .spawn(move || {
+            for (mut stream, command) in commands {
+                let command = command.unwrap_or_else(|| read_control_command(&mut stream));
+                if let Ok(command) = &command
+                    && let Some(reply) = control_admission_reply(command, admission)
+                {
+                    let _ = io::Write::write_all(&mut stream, reply.as_bytes());
+                    continue;
+                }
+                serial(stream, command);
+            }
+        });
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(error) => {
+            error!("control socket worker failed to start: {error}");
+            return;
+        }
+    };
+    let readers = Arc::new(AtomicUsize::new(0));
+    for stream in incoming {
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                error!("control socket accept failed: {error}");
+                break;
+            }
+        };
+        if readers.fetch_add(1, Ordering::AcqRel) >= CONTROL_READERS {
+            readers.fetch_sub(1, Ordering::AcqRel);
+            let _ = queue.send((stream, None));
+            continue;
+        }
+        let reader = ControlReader(readers.clone());
+        let reader_queue = queue.clone();
+        let spawned = std::thread::Builder::new()
+            .name("krun control conn".into())
+            .spawn(move || {
+                let _reader = reader;
+                let command = read_control_command(&mut stream);
+                if let Ok(command) = &command
+                    && let Some(reply) = control_admission_reply(command, admission)
+                {
+                    let _ = io::Write::write_all(&mut stream, reply.as_bytes());
+                    return;
+                }
+                let _ = reader_queue.send((stream, Some(command)));
+            });
+        if let Err(error) = spawned {
+            error!("control connection reader failed to start: {error}");
+        }
+    }
+    drop(queue);
+    let _ = worker.join();
+}
+
 fn handle_control_stream(
     mut stream: ControlStream,
+    command: io::Result<Vec<u8>>,
     vmm: &Arc<Mutex<vmm::Vmm>>,
-    admission: Option<ExecutionAdmission>,
 ) {
-    let response = match read_control_command(&mut stream) {
+    let response = match command {
         Ok(buf) if buf.is_empty() => "ERR EINVAL empty command\n".to_string(),
         Ok(buf) => {
             let cmd = String::from_utf8_lossy(&buf);
@@ -2223,7 +2313,6 @@ fn handle_control_stream(
             let lazy_ram = lazy_ram_unready(&verb);
             match verb.as_str() {
                 _ if lazy_ram.is_some() => format!("ERR EIO {}\n", lazy_ram.unwrap()),
-                "LEASE_ADMIT" => handle_execution_admission(_arg, admission),
                 #[cfg(all(
                     any(target_os = "linux", target_os = "macos"),
                     any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -2613,6 +2702,121 @@ fn handle_control_stream(
 mod control_command_tests {
     use super::*;
 
+    #[cfg(unix)]
+    unsafe extern "C" fn grant_until_42(_: *const c_void, _: *const u8, deadline: *mut u64) -> i32 {
+        // SAFETY: the control server passes a writable deadline for the duration of the call.
+        unsafe { *deadline = 42 };
+        0
+    }
+
+    #[cfg(unix)]
+    static GRANT_STATE: u8 = 0;
+
+    #[cfg(unix)]
+    fn granting_admission() -> ExecutionAdmission {
+        ExecutionAdmission {
+            callback: grant_until_42,
+            opaque: &GRANT_STATE as *const u8 as usize,
+        }
+    }
+
+    #[cfg(unix)]
+    fn ask_admission(stream: &std::os::unix::net::UnixStream) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        (&*stream)
+            .write_all(format!("LEASE_ADMIT {}\n", "01".repeat(16)).as_bytes())
+            .unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        reply
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admission_is_answered_while_a_serial_command_runs() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+
+        let (connections, incoming) = mpsc::channel::<io::Result<UnixStream>>();
+        let (entered, serial_entered) = mpsc::channel();
+        let (release, serial_release) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            serve_control(
+                incoming,
+                Some(granting_admission()),
+                move |mut stream, command| {
+                    let _ = entered.send(command.unwrap());
+                    let _ = serial_release.recv();
+                    let _ = stream.write_all(b"OK prepared\n");
+                },
+            )
+        });
+
+        let (mut checkpoint, server_end) = UnixStream::pair().unwrap();
+        connections.send(Ok(server_end)).unwrap();
+        checkpoint.write_all(b"PREPARE_SAVE /capture\n").unwrap();
+        assert_eq!(
+            serial_entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            b"PREPARE_SAVE /capture"
+        );
+
+        let (lease, server_end) = UnixStream::pair().unwrap();
+        connections.send(Ok(server_end)).unwrap();
+        assert_eq!(ask_admission(&lease), "OK LEASE 42\n");
+
+        release.send(()).unwrap();
+        let mut reply = String::new();
+        BufReader::new(&checkpoint).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "OK prepared\n");
+        drop(connections);
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saturated_readers_still_answer_admission() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+
+        let (connections, incoming) = mpsc::channel::<io::Result<UnixStream>>();
+        let (served, serial_served) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            serve_control(incoming, Some(granting_admission()), move |_, command| {
+                let _ = served.send(command.unwrap());
+            })
+        });
+
+        let silent: Vec<UnixStream> = (0..CONTROL_READERS)
+            .map(|_| {
+                let (client, server_end) = UnixStream::pair().unwrap();
+                connections.send(Ok(server_end)).unwrap();
+                client
+            })
+            .collect();
+        let (lease, server_end) = UnixStream::pair().unwrap();
+        connections.send(Ok(server_end)).unwrap();
+        assert_eq!(ask_admission(&lease), "OK LEASE 42\n");
+
+        drop(silent);
+        for _ in 0..CONTROL_READERS {
+            assert_eq!(
+                serial_served
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap(),
+                b""
+            );
+        }
+        drop(connections);
+        server.join().unwrap();
+    }
+
     #[cfg(snapshot_supported)]
     #[test]
     fn capture_limit_command_requires_bounded_components_and_keeps_path_tail() {
@@ -2918,15 +3122,9 @@ fn start_control_socket(
     std::thread::Builder::new()
         .name("krun control".into())
         .spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => handle_control_stream(stream, &vmm, admission),
-                    Err(e) => {
-                        error!("control socket accept failed: {e}");
-                        break;
-                    }
-                }
-            }
+            serve_control(listener.incoming(), admission, move |stream, command| {
+                handle_control_stream(stream, command, &vmm)
+            });
         })?;
 
     Ok(())
@@ -2951,15 +3149,9 @@ fn start_control_socket(
     std::thread::Builder::new()
         .name("krun control".into())
         .spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => handle_control_stream(stream, &vmm, admission),
-                    Err(e) => {
-                        error!("control socket accept failed: {e}");
-                        break;
-                    }
-                }
-            }
+            serve_control(listener.incoming(), admission, move |stream, command| {
+                handle_control_stream(stream, command, &vmm)
+            });
         })?;
 
     Ok(())
